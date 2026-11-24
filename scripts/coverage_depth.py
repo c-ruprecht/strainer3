@@ -675,6 +675,8 @@ def main():
 
     df_hits = pd.read_csv(hits_path, sep = '\t')
     df_counts = pd.read_csv(counts_path, sep = '\t')
+    #subset counts for filtered kmers
+    df_counts = df_counts.loc[df_counts['#kmer'].isin(df_hits['#kmer'])].copy()
 
     # get total evaluated kmers for relative abundance evaluation
     total_evaluated = df_hits.loc[df_hits['#kmer']=='total_evaluated'].drop(columns='#kmer').T.reset_index()#.to_dict()

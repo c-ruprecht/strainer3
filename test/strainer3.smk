@@ -69,7 +69,6 @@ rule kmer_filter:
         -O {params.outdir} \
         -n {wildcards.strain} \
         -m 0.01 \
-        --keep_equal_rare 
         """
 
 

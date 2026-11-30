@@ -351,18 +351,19 @@ def build_mapped_kmers_ahocorasick(records, kmers, terminal_dist):
     return df, dict_len
 
 # get kmer blocks: a new block starts at a new contig, a position gap, or (if count_cols is given) a change in count
-def add_block_ids(df, count_cols = ['pangenome_count', 'metagenome_count', 'drug_count']):
+def add_block_ids(df, count_cols=['pangenome_count', 'metagenome_count', 'drug_count']):
     df = df.sort_values(['contig_id', 'kmer_position']).copy()
 
     new_contig = df['contig_id'].ne(df['contig_id'].shift())
-    pos_break  = df.groupby('contig_id')['kmer_position'].diff().ne(1)
+    pos_break = df.groupby('contig_id')['kmer_position'].diff().ne(1)
     brk = new_contig | pos_break
 
     if count_cols:
-        df['count'] = df[count_cols].sum(axis=1)
+        # Treat negative sentinel values (such as -1 for uncounted) as 0 when summing
+        df['count'] = df[count_cols].clip(lower=0).sum(axis=1)
         brk = brk | df['count'].ne(df['count'].shift())
 
-    df['block_id'] = brk.cumsum()                                         # starts at 1
+    df['block_id'] = brk.cumsum()
     df['block_size'] = df.groupby('block_id')['block_id'].transform('size')
     return df
 
@@ -404,6 +405,7 @@ def call_blocks(df_blocks, df_hits, counts='count'):
     return df_gpd[out_cols]
 
 
+
 ### plots
 def plot_map(df_loc, outdir, prefix, df_hits=None, samples=None, ymax_min=20, s=3,
              quality='both', hit_cmap='viridis', hit_log=True, hit_q=0.995):
@@ -414,7 +416,12 @@ def plot_map(df_loc, outdir, prefix, df_hits=None, samples=None, ymax_min=20, s=
     """
     df_loc = df_loc.copy()
     df_loc['count'] = (df_loc[['pangenome_count', 'metagenome_count', 'drug_count']]
-                       .fillna(0).sum(axis=1).astype(int))
+                        .fillna(0)
+                        .clip(lower=0)
+                        .sum(axis=1)
+                        .astype(int)
+                    )
+    
     df_loc['rare_count'] = df_loc['rare_count'].fillna('not_rare')
 
     # ---------- shared layout: one sector, contigs concatenated ----------
@@ -677,6 +684,9 @@ def main():
     df_counts = pd.read_csv(counts_path, sep = '\t')
     #subset counts for filtered kmers
     df_counts = df_counts.loc[df_counts['#kmer'].isin(df_hits['#kmer'])].copy()
+    
+    if not 'drug_count' in df_counts.columns:
+        df_counts['drug_count'] = np.int64(-1)
 
     # get total evaluated kmers for relative abundance evaluation
     total_evaluated = df_hits.loc[df_hits['#kmer']=='total_evaluated'].drop(columns='#kmer').T.reset_index()#.to_dict()

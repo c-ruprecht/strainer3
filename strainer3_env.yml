@@ -39,3 +39,4 @@ dependencies:
   - make
   - pip
   - numba
+  - rasusa # downsample with gbases

@@ -25,3 +25,4 @@ example_workflows/config_strainer3_test_minerva.yaml
 **/__pycache__/
 *.pyc
 
+/test/scrub_presence/work

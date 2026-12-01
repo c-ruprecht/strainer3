@@ -142,4 +142,28 @@ void GEN_per_sample_kmer_counts_dual(const char *list_path,
                                      FILE *progress,
                                      const char *skip_file);
 
+/* Same, with the global-column rule chosen per list:
+     presence = 0  each sample adds its count of the k-mer (as _dual):
+                   every occurrence for FASTA/FASTQ, the stored count for
+                   a .kmdb;
+     presence = 1  each sample adds 1 for every k-mer it contains, so the
+                   column is the number of samples holding the k-mer
+                   (what scrub .kmdb / unitig FASTA inputs give anyway).
+   A list line may hold several comma-separated files (e.g. R1,R2): they
+   are one sample (one id, one +1 in presence mode, one summary row). */
+void GEN_per_sample_kmer_counts_mode(const char *list_path,
+                                     const char *sample_type,
+                                     unsigned int global_col,
+                                     int seed,
+                                     BIO_hash h,
+                                     int num_threads,
+                                     presence_writer *writer,
+                                     summary_writer  *summary,
+                                     seen_registry   *seen,
+                                     double cov_threshold,
+                                     unsigned long total_reference_kmers,
+                                     FILE *progress,
+                                     const char *skip_file,
+                                     int presence);
+
 #endif /* KMER_SCRUB_STREAMING_H */

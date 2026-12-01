@@ -51,6 +51,14 @@
 	is freed and never written or grown), which bounds both output size and
 	peak memory for ubiquitous k-mers. -P 0 writes every hit k-mer (no cap).
 
+	Metagenome count mode (-M, -B only): "count" (default, unchanged)
+	adds each sample's count of a k-mer to metagenome_count — every
+	occurrence in FASTA/FASTQ reads, the stored count of a .kmdb.
+	"presence" adds 1 per sample that contains the k-mer, so
+	metagenome_count is the number of -B samples holding it, as with the
+	presence-only scrub .kmdb / kmdb2fasta unitig inputs. A list line may
+	hold comma-separated files (R1,R2, several runs): one sample.
+
 	Architecture: single-pass per file. Workers do hot loop + scratch
 	sweep in parallel; a single writer thread assigns scrub_ids and
 	appends them to per-bucket id-lists (one queue record per sample).
@@ -89,10 +97,11 @@ int main(int argc, char *argv[])
 	double cov_threshold = DEFAULT_COVERAGE_THRESHOLD;
 	long presence_max = 0;
 	int  presence_given = 0;   /* presence file only with -P */
+	int  meta_presence = 0;    /* -M presence: -B samples add 1 per k-mer */
 	int c;
 	FILE *progress = NULL;
 
-	while ((c = getopt(argc, argv, "A:B:C:r:p:O:n:o:t:T:P:Hhud")) != EOF)
+	while ((c = getopt(argc, argv, "A:B:C:r:p:O:n:o:t:T:P:M:Hhud")) != EOF)
 		switch (c) {
 			case 'A': A_file = strdup(optarg); break;
 			case 'B': B_file = strdup(optarg); break;
@@ -105,6 +114,15 @@ int main(int argc, char *argv[])
 			case 't': num_threads = atoi(optarg); break;
 			case 'T': cov_threshold = atof(optarg); break;
 			case 'P': presence_max = atol(optarg); presence_given = 1; break;
+			case 'M':
+				if (strcmp(optarg, "presence") == 0)   meta_presence = 1;
+				else if (strcmp(optarg, "count") == 0) meta_presence = 0;
+				else {
+					fprintf(stderr, "error: -M must be 'count' or 'presence' "
+					        "(got '%s')\n", optarg);
+					exit(EXIT_FAILURE);
+				}
+				break;
 			case 'u':
 			case 'h': usage(0); break;
 			default:  usage(1); break;
@@ -112,6 +130,8 @@ int main(int argc, char *argv[])
 
 	if (!r_file || (!A_file && !B_file && !C_file))
 		usage(1);
+	if (meta_presence && !B_file)
+		fprintf(stderr, "warning: -M presence only applies to -B; no -B given\n");
 	{
 		size_t rl = strlen(r_file);
 		if ((rl > 5 && strcmp(r_file + rl - 5, ".kmdb") == 0) ||
@@ -188,6 +208,10 @@ int main(int argc, char *argv[])
 		            : " (k-mers seen in more samples are dropped)");
 	else
 		fprintf(stderr, "presence index: off (no -P given, no presence file)\n");
+	if (B_file)
+		fprintf(stderr, "metagenome count mode (-M): %s\n",
+		        meta_presence ? "presence (+1 per -B sample containing the k-mer)"
+		                      : "count (every occurrence / stored count)");
 	fprintf(stderr, "output prefix: %s\n", out_prefix);
 
 	/* No -P: w stays NULL. The workers then write summary rows inline
@@ -225,10 +249,10 @@ int main(int argc, char *argv[])
 
 	/* -B → metagenome (col 2) + me rows */
 	if (B_file)
-		GEN_per_sample_kmer_counts_dual(B_file, "me", 2, seed, seqHash,
+		GEN_per_sample_kmer_counts_mode(B_file, "me", 2, seed, seqHash,
 		                                num_threads, w, summary, seen,
 		                                cov_threshold, total_ref_kmers,
-		                                progress, NULL);
+		                                progress, NULL, meta_presence);
 
 	/* -C → drug (col 3) + dr rows; reference-skip preserved */
 	if (C_file)
@@ -281,6 +305,7 @@ static void usage(int status)
 	    "                       [-C <file listing drug-strain genome filenames>]\n"
 	    "                       [-T <coverage threshold, default 1.0>]\n"
 	    "                       [-P <presence cap; writes the presence file>]\n"
+	    "                       [-M <count|presence; -B count mode, default count>]\n"
 	    "                       [-p <progress log file>]\n"
 	    "                       [-t <num threads, default 4>]\n"
 	    "\n"
@@ -309,6 +334,19 @@ static void usage(int status)
 	    "  counts) or .kmdb databases from kmer_metagenome_db (the stored\n"
 	    "  count is added; a .kmdb's blocks are split over the threads, so\n"
 	    "  a single metagenome uses all -t threads).\n"
+	    "  A list line may hold several comma-separated files of one sample\n"
+	    "  (e.g. R1.fastq.gz,R2.fastq.gz, or several runs): they are counted\n"
+	    "  as one sample (one sample_id: the first file's, mate suffix such as\n"
+	    "  _1/_R1 removed; one summary row).\n"
+	    "\n"
+	    "  -M:     how a -B sample adds to metagenome_count.\n"
+	    "          count (default): its count of the k-mer — every occurrence\n"
+	    "          in reads, the stored count of a .kmdb (unchanged behaviour).\n"
+	    "          presence: 1 if the sample contains the k-mer, so\n"
+	    "          metagenome_count = number of -B samples holding it, the\n"
+	    "          same rule as scrub .kmdb / unitig FASTA from\n"
+	    "          kmer_metagenome_db -m scrub (use with raw FASTQ lists).\n"
+	    "          -A and -C always use count.\n"
 	    "\n"
 	    "  -T:     coverage threshold. If coverage_pct > T, the sample's\n"
 	    "          counts are NOT added to the global column (is_in_global\n"

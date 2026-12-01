@@ -781,6 +781,20 @@ static inline void scr_hit(scratch_t *sc, uint32_t row)
 	if (sc->cnt[row]++ == 0) touched_push(&sc->rows, row);
 }
 
+/* Move a worker's private counts into its scratch column, for the sweeps
+   (the column is owned by this worker, so a plain add is safe). */
+static void scratch_flush_to_column(BIO_hash h, const ref_index_t *ix,
+                                    scratch_t *sc, unsigned int scratch_col)
+{
+	for (size_t q = 0; q < sc->rows.n; q++) {
+		uint32_t r = sc->rows.b[q];
+		unsigned int *counts = (unsigned int *)h->data[ix->row_bucket[r]].DATA;
+		counts[scratch_col] += sc->cnt[r];
+		sc->cnt[r] = 0;
+	}
+	sc->rows.n = 0;
+}
+
 /* Returns 0 on success, 1 if a window was matched via the string path (the
    caller must then use the sweeps for this sample; the private counts have
    been folded into the scratch column), -1 if the file could not be opened
@@ -859,17 +873,8 @@ static int calculate_kmer_count_scratch_fast(const char *file, const int seed,
 	kseq_destroy(seq);
 	gzclose(fp);
 
-	if (used_string_path) {
-		/* the sweeps read the scratch column: move the private counts there
-		   (the column is owned by this worker, so a plain add is safe) */
-		for (size_t q = 0; q < sc->rows.n; q++) {
-			uint32_t r = sc->rows.b[q];
-			unsigned int *counts = (unsigned int *)h->data[ix->row_bucket[r]].DATA;
-			counts[scratch_col] += sc->cnt[r];
-			sc->cnt[r] = 0;
-		}
-		sc->rows.n = 0;
-	}
+	if (used_string_path)
+		scratch_flush_to_column(h, ix, sc, scratch_col);
 	return used_string_path;
 }
 
@@ -889,7 +894,8 @@ static uint32_t *collect_zero_and_maybe_merge_touched(BIO_hash h, const ref_inde
                                                       scratch_t *sc,
                                                       unsigned int global_col,
                                                       int merge_into_global,
-                                                      unsigned long n_collect)
+                                                      unsigned long n_collect,
+                                                      int presence)
 {
 	uint32_t *out = NULL;
 	if (n_collect > 0) {
@@ -904,7 +910,7 @@ static uint32_t *collect_zero_and_maybe_merge_touched(BIO_hash h, const ref_inde
 		if (c == 0) continue;
 		if (ix->row_ref[r] && k < (uint32_t)n_collect) out[k++] = ix->row_bucket[r];
 		if (merge_into_global)   /* shared accumulator, folded into global_col per list */
-			__sync_fetch_and_add(&ix->gacc[r], c);
+			__sync_fetch_and_add(&ix->gacc[r], presence ? 1u : c);
 		sc->cnt[r] = 0;
 	}
 	sc->rows.n = 0;
@@ -1132,6 +1138,49 @@ static int is_sample_path(const char *path)
 	return 0;
 }
 
+/* One list line is one sample. Several files of one sample (R1,R2 mates,
+   several runs) are given comma-separated on that line; their hits are
+   counted into the same sample. Splits a line into trimmed, non-empty
+   paths; returns the count, *out (malloc'd, caller frees out[i] and out). */
+static int split_sample_paths(const char *line, char ***out)
+{
+	int cap = 2, n = 0;
+	char **v = malloc(sizeof(char *) * cap);
+	char *buf = strdup(line);
+	if (!v || !buf) { perror("malloc"); exit(EXIT_FAILURE); }
+	char *save = NULL;
+	for (char *t = strtok_r(buf, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
+		while (*t == ' ' || *t == '\t') t++;
+		char *e = t + strlen(t);
+		while (e > t && (e[-1] == ' ' || e[-1] == '\t')) *--e = '\0';
+		if (*t == '\0') continue;
+		if (n == cap) {
+			cap *= 2;
+			v = realloc(v, sizeof(char *) * cap);
+			if (!v) { perror("realloc"); exit(EXIT_FAILURE); }
+		}
+		v[n] = strdup(t);
+		if (!v[n]) { perror("strdup"); exit(EXIT_FAILURE); }
+		n++;
+	}
+	free(buf);
+	*out = v;
+	return n;
+}
+
+/* Sample id of a multi-file line: the first file's id without a mate
+   suffix (ERR1_1 -> ERR1, x_R1_001 -> x, x.R1 -> x, x_PE1 -> x). */
+static void strip_mate_suffix(char *id)
+{
+	static const char *suf[] = { "_R1_001", "_PE1", "_R1", ".R1", "-R1",
+	                             "_1", ".1", "-1", NULL };
+	size_t l = strlen(id);
+	for (int i = 0; suf[i]; i++) {
+		size_t m = strlen(suf[i]);
+		if (l > m && strcmp(id + l - m, suf[i]) == 0) { id[l - m] = '\0'; return; }
+	}
+}
+
 /* ── Worker pool ──────────────────────────────────────────────────────── */
 
 typedef struct {
@@ -1170,6 +1219,11 @@ typedef struct {
 	ref_kmer_t      *ref_kmers;     /* sorted reference k-mers */
 	size_t           n_ref_kmers;
 	ref_index_t     *ref_index;     /* 2-bit lookup for FASTA/FASTQ jobs */
+
+	/* 1: a sample adds 1 to the global column for every k-mer it contains
+	   (presence), whatever the k-mer's count in it; 0: the count is added
+	   (legacy). Set per list by GEN_per_sample_kmer_counts_mode(). */
+	int              presence;
 } worker_pool_t;
 
 /* Single-pass: collect bucket indices of hit kmers, optionally fold
@@ -1193,7 +1247,8 @@ static uint32_t *collect_zero_and_maybe_merge(BIO_hash h,
                                               unsigned int scratch_col,
                                               unsigned int global_col,
                                               int merge_into_global,
-                                              unsigned long n_unique)
+                                              unsigned long n_unique,
+                                              int presence)
 {
 	uint32_t *out = NULL;
 	if (n_unique > 0) {
@@ -1211,7 +1266,7 @@ static uint32_t *collect_zero_and_maybe_merge(BIO_hash h,
 			out[k++] = (uint32_t)i;
 
 		if (merge_into_global)
-			__sync_fetch_and_add(&counts[global_col], c);
+			__sync_fetch_and_add(&counts[global_col], presence ? 1u : c);
 		counts[scratch_col] = 0;
 	}
 	/* k should equal n_unique. If hash mutated mid-flight (it can't here)
@@ -1252,29 +1307,42 @@ static void *worker_main(void *arg)
 			continue;
 		}
 
-		kmdb_t *db = NULL;
+		/* one line = one sample; comma-separated files are counted together */
+		char **files = NULL;
+		int nf = split_sample_paths(path, &files);
+		if (nf == 0) {
+			free(files); free(job->filepath); free(job);
+			continue;
+		}
+		kmdb_t **dbs = calloc((size_t)nf, sizeof(kmdb_t *));
+		if (!dbs) { perror("calloc"); exit(EXIT_FAILURE); }
 		char *id = NULL;
-		if (kmdb_is_kmdb_path(path)) {
+		for (int f = 0; f < nf; f++) {
+			if (!kmdb_is_kmdb_path(files[f])) continue;
 			/* fatal rather than skipped: a silently missing background
 			   sample would leave k-mers looking more specific than they are */
-			db = kmdb_open(path);
-			if (!db) {
-				fprintf(stderr, "error: %s is not a readable .kmdb\n", path);
+			dbs[f] = kmdb_open(files[f]);
+			if (!dbs[f]) {
+				fprintf(stderr, "error: %s is not a readable .kmdb\n", files[f]);
 				exit(EXIT_FAILURE);
 			}
-			if ((int)db->k != p->seed) {
+			if ((int)dbs[f]->k != p->seed) {
 				fprintf(stderr, "error: %s was built with k=%u, the scrub "
-				        "uses k=%d\n", path, db->k, p->seed);
+				        "uses k=%d\n", files[f], dbs[f]->k, p->seed);
 				exit(EXIT_FAILURE);
 			}
-			id = kmdb_meta_get(db, "sample_id");
+			if (f == 0) id = kmdb_meta_get(dbs[f], "sample_id");
 		}
-		if (!id) id = sample_id_for_path(path);
+		if (!id) {
+			id = sample_id_for_path(files[0]);
+			if (nf > 1) strip_mate_suffix(id);
+		}
 		if (seen_registry_check_and_add(p->seen, p->sample_type, id)) {
 			fprintf(stderr,
 			        "skipping %s: sample_id '%s' (type=%s) already processed\n",
 			        path, id, p->sample_type);
-			kmdb_close(db);
+			for (int f = 0; f < nf; f++) { kmdb_close(dbs[f]); free(files[f]); }
+			free(dbs); free(files);
 			free(id); free(job->filepath); free(job);
 			continue;
 		}
@@ -1287,25 +1355,35 @@ static void *worker_main(void *arg)
 			pthread_mutex_unlock(&p->progress_mtx);
 		}
 
-		if (db) {
-			/* split this sample's blocks over our share of the threads */
-			int busy = p->n_jobs < p->num_threads ? p->n_jobs : p->num_threads;
-			int helpers = busy > 0 ? p->num_threads / busy : 1;
-			if (calculate_kmer_count_scratch_kmdb(db, p->ref_kmers,
-			                                      p->n_ref_kmers, p->h,
-			                                      scratch_col, helpers) != 0) {
-				fprintf(stderr, "error: %s could not be read completely; "
-				        "stopping rather than writing partial counts\n", path);
-				exit(EXIT_FAILURE);
+		int use_sweep = 0;   /* .kmdb / string-path hits live in the scratch column */
+		for (int f = 0; f < nf; f++) {
+			if (dbs[f]) {
+				/* split this sample's blocks over our share of the threads */
+				int busy = p->n_jobs < p->num_threads ? p->n_jobs : p->num_threads;
+				int helpers = busy > 0 ? p->num_threads / busy : 1;
+				if (calculate_kmer_count_scratch_kmdb(dbs[f], p->ref_kmers,
+				                                      p->n_ref_kmers, p->h,
+				                                      scratch_col, helpers) != 0) {
+					fprintf(stderr, "error: %s could not be read completely; "
+					        "stopping rather than writing partial counts\n", files[f]);
+					exit(EXIT_FAILURE);
+				}
+				kmdb_close(dbs[f]);
+				dbs[f] = NULL;
+				use_sweep = 1;
+			} else {
+				int rc = calculate_kmer_count_scratch_fast(files[f], p->seed, p->h,
+				                                           scratch_col, p->ref_index, &sc);
+				if (rc == 1) use_sweep = 1;       /* string-path hits not in list */
 			}
-			kmdb_close(db);
 		}
-		int use_sweep = db != NULL;   /* .kmdb: helpers share the column, sweep */
-		if (!db) {
-			int rc = calculate_kmer_count_scratch_fast(path, p->seed, p->h, scratch_col,
-			                                           p->ref_index, &sc);
-			if (rc == 1) use_sweep = 1;           /* string-path hits not in list */
-		}
+		/* mixed line (a file needed the sweep, another stayed private):
+		   bring the private counts into the column too. No-op for one file. */
+		if (use_sweep && sc.rows.n > 0)
+			scratch_flush_to_column(p->h, p->ref_index, &sc, scratch_col);
+		for (int f = 0; f < nf; f++) free(files[f]);
+		free(files);
+		free(dbs);
 
 		unsigned long n_unique = use_sweep ? count_unique_in_column(p->h, scratch_col)
 		                                   : count_unique_touched(p->h, p->ref_index, &sc);
@@ -1332,10 +1410,10 @@ static void *worker_main(void *arg)
 		unsigned long n_collect = (is_in_global && p->writer) ? n_unique : 0;
 		uint32_t *idxs = use_sweep
 		    ? collect_zero_and_maybe_merge(p->h, scratch_col, p->global_col,
-		                                   is_in_global, n_collect)
+		                                   is_in_global, n_collect, p->presence)
 		    : collect_zero_and_maybe_merge_touched(p->h, p->ref_index, &sc,
 		                                           p->global_col, is_in_global,
-		                                           n_collect);
+		                                           n_collect, p->presence);
 
 		if (p->writer) {
 			/* Hand off to writer; writer assigns scrub_id and writes summary. */
@@ -1389,6 +1467,27 @@ void GEN_per_sample_kmer_counts_dual(const char *list_path,
                                      unsigned long total_reference_kmers,
                                      FILE *progress,
                                      const char *skip_file)
+{
+	GEN_per_sample_kmer_counts_mode(list_path, sample_type, global_col, seed, h,
+	                                num_threads, writer, summary, seen,
+	                                cov_threshold, total_reference_kmers,
+	                                progress, skip_file, /*presence*/ 0);
+}
+
+void GEN_per_sample_kmer_counts_mode(const char *list_path,
+                                     const char *sample_type,
+                                     unsigned int global_col,
+                                     int seed,
+                                     BIO_hash h,
+                                     int num_threads,
+                                     presence_writer *writer,
+                                     summary_writer  *summary,
+                                     seen_registry   *seen,
+                                     double cov_threshold,
+                                     unsigned long total_reference_kmers,
+                                     FILE *progress,
+                                     const char *skip_file,
+                                     int presence)
 {
 	if (writer) {
 		presence_writer_attach_summary(writer, summary);
@@ -1446,6 +1545,7 @@ void GEN_per_sample_kmer_counts_dual(const char *list_path,
 	p.skip_file       = skip_file;
 	p.progress        = progress;
 	p.n_jobs          = nlines;
+	p.presence        = presence;
 	{
 		scan_class_init();
 		ref_cache_get(h, seed);

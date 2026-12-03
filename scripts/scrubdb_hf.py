@@ -5,6 +5,7 @@ scrubdb_hf.py - package, upload and restore the scrub database via a Hugging Fac
 Subcommands
   pack     Stage everything into sharded archives + a manifest (this folder IS the repo layout)
   upload   Create the dataset repo if needed and upload the staging folder (resumable)
+  update   Replace only the metagenomes of an existing release (genomes/RocksDB kept), new tag
   pull     Download from HF, then run `restore`
   restore  Verify checksums and unpack into --dest
 
@@ -27,6 +28,7 @@ the directory name it gets on restore.
 """
 import argparse
 import datetime
+import fnmatch
 import hashlib
 import json
 import os
@@ -371,6 +373,111 @@ def cmd_upload(a):
     log("Upload finished.")
 
 
+# ----------------------------------------------------------------------------- update
+
+def _upload_staging(api, repo, staging, workers, message):
+    ignore = [".state/*", ".state/**", ".cache/**", "*.tmp", "*.filelist"]
+    if hasattr(api, "upload_large_folder"):
+        api.upload_large_folder(repo_id=repo, folder_path=staging, repo_type="dataset",
+                                ignore_patterns=ignore, num_workers=workers)
+    else:
+        api.upload_folder(repo_id=repo, folder_path=staging, repo_type="dataset",
+                          ignore_patterns=ignore, commit_message=message)
+
+
+def cmd_update(a):
+    """Replace only the metagenomes section of an existing release; genomes + RocksDB stay as they are
+    on HF (not re-packed, not re-uploaded). The new MANIFEST/checksums are the base release's entries
+    with the metagenome entries swapped out."""
+    from huggingface_hub import HfApi, hf_hub_download, CommitOperationDelete
+
+    staging = Path(a.staging).resolve()
+    src = Path(a.metagenomes_dir).resolve()
+    if staging == src or src in staging.parents or staging in src.parents:
+        die(f"--staging {staging} overlaps the source {src}; use a separate folder (e.g. scratch)")
+    for leftover in ("genomes", "rocksdb"):
+        if (staging / leftover).exists():
+            die(f"{staging / leftover} exists - use a fresh staging folder for `update` "
+                f"(everything in it gets uploaded)")
+    (staging / "manifest").mkdir(parents=True, exist_ok=True)
+
+    # 1. base release manifest
+    log(f"Reading base manifest {a.repo}@{a.base_revision}")
+    base = {rel: Path(hf_hub_download(a.repo, rel, repo_type="dataset", revision=a.base_revision)).read_text()
+            for rel in ("MANIFEST.json", "manifest/checksums.sha256")}
+    man = json.loads(base["MANIFEST.json"])
+    if man["format_version"] != FORMAT_VERSION:
+        die(f"base release has format_version {man['format_version']}, script expects {FORMAT_VERSION}")
+    old_meta = man["sections"].get("metagenomes")
+    log(f"  base: " + ", ".join(f"{s}={i['count']}" for s, i in man["sections"].items())
+        + (f", rocksdb={man['rocksdb']['name']}" if man.get("rocksdb") else ""))
+
+    # 2. pack the new metagenomes
+    sizes = scan_entries("metagenomes", src, a.metagenome_pattern, True, a.scan_workers)
+    codec = pick_codec(a.metagenome_codec)
+    if a.dry_run:
+        log(f"  would replace {old_meta['count'] if old_meta else 0} metagenomes with {len(sizes)} "
+            f"(codec {codec}), e.g. {sorted(sizes)[:3]}")
+        log("Dry run - nothing written.")
+        return
+    info, cs = pack_section("metagenomes", src, sizes, staging, codec,
+                            int(a.shard_gb * 1024 ** 3), a.threads, a.jobs)
+
+    # 3. merge manifest + checksums (base entries minus old metagenomes, plus new metagenomes)
+    sums = {}
+    for line in base["manifest/checksums.sha256"].splitlines():
+        if line.strip():
+            h, rel = line.split(None, 1)
+            if not rel.strip().startswith("metagenomes/"):
+                sums[rel.strip()] = h
+    sums.update(cs)
+    with open(staging / "manifest" / "checksums.sha256", "w") as f:
+        for rel in sorted(sums):
+            f.write(f"{sums[rel]}  {rel}\n")
+    if a.list_pattern:
+        info["list_pattern"] = a.list_pattern
+        n_listed = sum(fnmatch.fnmatch(n, a.list_pattern) for n in sizes)
+        if not n_listed:
+            die(f"--list-pattern {a.list_pattern!r} matches none of the packed entries")
+        log(f"  {n_listed} of {len(sizes)} entries go into {LIST_FILES['metagenomes']} ({a.list_pattern})")
+    man["sections"]["metagenomes"] = info
+    man["created"] = datetime.datetime.now().isoformat(timespec="seconds")
+    man["updated"] = {"base_revision": a.base_revision, "replaced_sections": ["metagenomes"]}
+    (staging / "MANIFEST.json").write_text(json.dumps(man, indent=2))
+    log(f"Staging complete: {staging} ({info['count']} metagenomes in {len(info['shards'])} shard(s))")
+    if a.no_upload:
+        log("--no-upload: stopping here; rerun without it to upload (packed shards are reused)")
+        return
+
+    # 4. upload new metagenome shards + manifest files
+    api = HfApi()
+    log(f"Logged in as: {api.whoami()['name']}")
+    _upload_staging(api, a.repo, staging, a.workers, f"Update metagenomes ({a.tag})")
+
+    # 5. remove metagenome shards of the old release that the new manifest no longer lists
+    keep = set(info["shards"])
+    stale = [f for f in api.list_repo_files(a.repo, repo_type="dataset")
+             if f.startswith("metagenomes/") and f not in keep]
+    if stale:
+        log(f"Deleting {len(stale)} stale metagenome shard(s) from main")
+        api.create_commit(a.repo, repo_type="dataset",
+                          operations=[CommitOperationDelete(path_in_repo=f) for f in stale],
+                          commit_message=f"Remove old metagenome shards ({a.tag})")
+
+    # 6. everything the new manifest needs must be on main before tagging
+    remote = set(api.list_repo_files(a.repo, repo_type="dataset"))
+    need = {"MANIFEST.json", "manifest/checksums.sha256"} | set(sums)
+    need |= {f"manifest/{s}.tsv" for s in man["sections"]}
+    missing = sorted(need - remote)
+    if missing:
+        die(f"{len(missing)} file(s) missing on main, not tagging; e.g. {missing[:5]} "
+            f"(rerun the same command to resume)")
+
+    api.create_tag(a.repo, tag=a.tag, repo_type="dataset",
+                   tag_message=f"metagenomes replaced; genomes + RocksDB unchanged from {a.base_revision}")
+    log(f"Tagged main as {a.tag}; {a.base_revision} still points at the previous release")
+
+
 # ----------------------------------------------------------------------------- pull / restore
 
 def wanted(a):
@@ -498,6 +605,8 @@ def cmd_restore(a):
     for s in sections:
         out = dest / LIST_FILES[s]
         names = sorted(r[0] for r in read_tsv(dl / "manifest" / f"{s}.tsv"))
+        if sections[s].get("list_pattern"):      # e.g. list only *.fasta.gz, not the side files
+            names = [n for n in names if fnmatch.fnmatch(n, sections[s]["list_pattern"])]
         out.write_text("".join(f"{dest / s / n}\n" for n in names))
         log(f"Wrote {out.name} ({len(names)} paths)")
 
@@ -540,6 +649,26 @@ def main():
     p.add_argument("--tag", help="tag this upload, e.g. v2026.10")
     p.add_argument("--workers", type=int, default=8)
     p.set_defaults(func=cmd_upload)
+
+    p = sub.add_parser("update", help="replace only the metagenomes of an existing release and tag it")
+    p.add_argument("--repo", required=True)
+    p.add_argument("--base-revision", required=True, help="release to build on, e.g. v2026.10")
+    p.add_argument("--tag", required=True, help="new tag, e.g. v2026.12")
+    p.add_argument("--metagenomes-dir", required=True, help="folder whose *.kmdb entries replace metagenomes/")
+    p.add_argument("--metagenome-pattern", default="*.kmdb")
+    p.add_argument("--metagenome-codec", choices=list(CODECS),
+                   help="default: zstd, else pigz, else gzip; use none for already-gzipped files")
+    p.add_argument("--list-pattern", help="only entries matching this go into metagenomes_to_scrub.txt "
+                                          "on restore (others are still packed), e.g. '*.kmdb.fasta.gz'")
+    p.add_argument("--staging", required=True, help="NEW, empty folder (everything in it is uploaded)")
+    p.add_argument("--shard-gb", type=float, default=10)
+    p.add_argument("--threads", type=int, default=os.cpu_count() or 4)
+    p.add_argument("--jobs", type=int, default=4)
+    p.add_argument("--scan-workers", type=int, default=32)
+    p.add_argument("--workers", type=int, default=8, help="upload workers")
+    p.add_argument("--no-upload", action="store_true", help="pack + merge manifest only")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=cmd_update)
 
     def add_restore_args(p):
         p.add_argument("--download-dir", required=True, help="where archives are / will be downloaded")

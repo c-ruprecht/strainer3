@@ -51,25 +51,28 @@ snakemake -s strainer3.smk --cores 12 --quiet rules
 ## Pulling scrub database
 
 The scrub database contains ~160k dereplicated genomes of high quality (checkm2 completeness >99%, contamination <0.5%) and ~500 metagenomes of individual patients. A sourmash .rocksdb was created from the genomes which can be used to subset the genome database for your target strains. 
-The metagenomes where built into kmdb files, scrubbing their kmers using the genome database. In each metagenome kmers are kept with count >= 2.
+The metagenomes are compressed unitig fasta files that have maximally 2 counts in the pangenome.
 - full size: ~400 GiB
 - genomes: 157296
 - metagenomes: 511
 - sourmash db: 1
 
-To download the full database, unpack and clean up the download directory. During the building process you require roughly 2x the full database size (~800 GiB) of free disk space.
+To download the full database, unpack and clean up the download directory. During the building process you require roughly 400-500 gb of diskspace. 
 
 ````bash
 conda activate strainer3_env
 python scripts/scrubdb_hf.py pull \
   --repo         cruprecht/strainer3-scrub-db \
-  --revision     v2026.10 \
+  --revision     v2026.12 \
   --download-dir /path/to/download/dir \
   --dest         /path/to/final/db \
-  --cleanup
+  --cleanup \
+  --jobs 4
 ````
+
 # Running strainer3:
 - there is an example workflow that runs a full snakemake for all genomes in a set of genome lists
+
 ## Preparation
 ### dereplicate strains you want to track and create one or more genome list files
 - you can use tools like skani, or also genome_compare_presence to dereplicate strains

@@ -6,7 +6,7 @@ Subcommands
   pack     Stage everything into sharded archives + a manifest (this folder IS the repo layout)
   upload   Create the dataset repo if needed and upload the staging folder (resumable)
   update   Replace only the metagenomes of an existing release (genomes/RocksDB kept), new tag
-  pull     Download from HF, then run `restore`
+  pull     Download from HF, then run `restore` (--cleanup: download/verify/unpack/delete per archive)
   restore  Verify checksums and unpack into --dest
 
 Repo / staging layout
@@ -480,6 +480,10 @@ def cmd_update(a):
 
 # ----------------------------------------------------------------------------- pull / restore
 
+def mark_path(marks, rel):
+    return marks / (rel.replace("/", "__") + ".ok")
+
+
 def wanted(a):
     """Which parts the user asked for."""
     return {
@@ -492,6 +496,10 @@ def wanted(a):
 def cmd_pull(a):
     from huggingface_hub import snapshot_download
 
+    if a.cleanup:
+        pull_streaming(a)
+        cmd_restore(a)          # everything is already unpacked: only verifies sizes + writes path lists
+        return
     w = wanted(a)
     allow = ["MANIFEST.json", "README.md", "manifest/*"] + [f"{k}/*" for k, v in w.items() if v]
     log(f"Downloading {a.repo}@{a.revision or 'main'} -> {a.download_dir}")
@@ -504,6 +512,98 @@ def cmd_pull(a):
         max_workers=a.workers,
     )
     cmd_restore(a)
+
+
+def pull_streaming(a):
+    """Low-disk pull: per archive download -> sha256 -> unpack -> delete.
+    Peak extra space is about --jobs shards (or one RocksDB part), not the whole release."""
+    from huggingface_hub import hf_hub_download, snapshot_download
+
+    dl = Path(a.download_dir).resolve()
+    dest = Path(a.dest).resolve()
+    log(f"Low-disk pull of {a.repo}@{a.revision or 'main'}: archives are deleted right after unpacking")
+    snapshot_download(repo_id=a.repo, repo_type="dataset", revision=a.revision, local_dir=dl,
+                      allow_patterns=["MANIFEST.json", "README.md", "manifest/*"])
+    man = json.loads((dl / "MANIFEST.json").read_text())
+    if man["format_version"] != FORMAT_VERSION:
+        die(f"unsupported format_version {man['format_version']} (script expects {FORMAT_VERSION})")
+    w = wanted(a)
+    sections = {s: info for s, info in man["sections"].items() if w[s]}
+    rdb = man["rocksdb"] if w["rocksdb"] else None
+    rdb_name = a.rocksdb_name or (rdb["name"] if rdb else None)
+    for cname in {i["codec"] for i in sections.values()} | ({rdb["codec"]} if rdb else set()):
+        tool = CODECS[cname]["decomp"].split()[0]
+        if not shutil.which(tool):
+            die(f"`{tool}` is required to unpack this repo")
+
+    sums = {}
+    for line in (dl / "manifest" / "checksums.sha256").read_text().splitlines():
+        if line.strip():
+            h, rel = line.split(None, 1)
+            sums[rel.strip()] = h
+    marks = dest / ".restore_state"
+    marks.mkdir(parents=True, exist_ok=True)
+
+    def fetch(rel):
+        p = Path(hf_hub_download(a.repo, rel, repo_type="dataset", revision=a.revision, local_dir=dl))
+        if not a.skip_verify and sha256(p) != sums.get(rel):
+            p.unlink(missing_ok=True)
+            die(f"checksum mismatch: {rel} (deleted; rerun to download it again)")
+        return p
+
+    for s, info in sections.items():
+        decomp = CODECS[info["codec"]]["decomp"]
+        target = dest / s
+        target.mkdir(parents=True, exist_ok=True)
+
+        def one(rel, decomp=decomp, target=target):
+            if mark_path(marks, rel).exists():
+                return rel, "already unpacked"
+            p = fetch(rel)
+            run(f"{decomp} {q(str(p))} | tar -x --no-same-owner -f - -C {q(str(target))}")
+            mark_path(marks, rel).touch()
+            p.unlink()
+            return rel, "verified, unpacked, archive removed"
+
+        log(f"{s}: {len(info['shards'])} shard(s), {a.jobs} at a time")
+        with ThreadPoolExecutor(max_workers=a.jobs) as ex:
+            futs = [ex.submit(one, r) for r in info["shards"]]
+            for k, f in enumerate(as_completed(futs), 1):
+                rel, status = f.result()
+                log(f"  [{k}/{len(info['shards'])}] {rel} ({status})")
+
+    if rdb:
+        rtarget = (Path(a.rocksdb_dest).resolve() if a.rocksdb_dest else dest) / rdb_name
+        mark = marks / "rocksdb.ok"
+        if mark.exists() and rtarget.exists():
+            log(f"RocksDB already unpacked at {rtarget}")
+            return
+        if rtarget.exists():
+            if not a.force:
+                die(f"{rtarget} exists (maybe from an interrupted run); use --force to overwrite")
+            shutil.rmtree(rtarget)
+        rtarget.mkdir(parents=True)
+        log(f"RocksDB: streaming {len(rdb['parts'])} part(s) into {rtarget}, one part on disk at a time")
+        proc = subprocess.Popen(["bash", "-o", "pipefail", "-c",
+                                 f"{CODECS[rdb['codec']]['decomp']} | "
+                                 f"tar -x --no-same-owner -f - -C {q(str(rtarget))}"],
+                                stdin=subprocess.PIPE)
+        try:
+            for k, rel in enumerate(rdb["parts"], 1):
+                p = fetch(rel)
+                with open(p, "rb") as f:
+                    shutil.copyfileobj(f, proc.stdin, 16 << 20)
+                p.unlink()
+                log(f"  [{k}/{len(rdb['parts'])}] {rel} (verified, unpacked, removed)")
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        except BaseException:
+            proc.kill()
+            raise
+        if proc.wait() != 0:
+            die("RocksDB unpack failed; rerun with --force to start the RocksDB over")
+        mark.touch()
 
 
 def cmd_restore(a):
@@ -521,7 +621,9 @@ def cmd_restore(a):
     marks.mkdir(parents=True, exist_ok=True)
 
     def mark_of(rel):
-        return marks / (rel.replace("/", "__") + ".ok")
+        return mark_path(marks, rel)
+
+    rdb_done = rdb is not None and (marks / "rocksdb.ok").exists()
 
     for cname in {i["codec"] for i in sections.values()} | ({rdb["codec"]} if rdb else set()):
         tool = CODECS[cname]["decomp"].split()[0]
@@ -530,7 +632,10 @@ def cmd_restore(a):
 
     present = [p for i in sections.values() for p in i["shards"]]
     present += rdb["parts"] if rdb else []
-    missing = [p for p in present if not (dl / p).exists()]
+    done = {p for i in sections.values() for p in i["shards"] if mark_of(p).exists()}
+    if rdb_done:
+        done |= set(rdb["parts"])
+    missing = [p for p in present if p not in done and not (dl / p).exists()]
     if missing:
         die(f"{len(missing)} file(s) missing from {dl}, e.g. {missing[:3]}")
 
@@ -561,6 +666,8 @@ def cmd_restore(a):
                 return rel, "already unpacked"
             run(f"{decomp} {q(str(dl / rel))} | tar -x --no-same-owner -f - -C {q(str(target))}")
             mark_of(rel).touch()
+            if a.cleanup:
+                (dl / rel).unlink(missing_ok=True)
             return rel, "unpacked"
 
         log(f"Unpacking {len(info['shards'])} {s} shard(s) into {target}")
@@ -677,7 +784,9 @@ def main():
         p.add_argument("--rocksdb-name", help="override the RocksDB directory name on restore")
         p.add_argument("--jobs", type=int, default=4)
         p.add_argument("--skip-verify", action="store_true", help="skip sha256 of downloaded files")
-        p.add_argument("--cleanup", action="store_true", help="delete archives after successful restore")
+        p.add_argument("--cleanup", action="store_true",
+                       help="delete each archive right after it is verified and unpacked; with `pull` this "
+                            "also downloads one archive at a time (low disk: ~unpacked size + jobs x shard)")
         p.add_argument("--force", action="store_true", help="overwrite existing RocksDB")
         p.add_argument("--no-genomes", action="store_true")
         p.add_argument("--no-metagenomes", action="store_true")

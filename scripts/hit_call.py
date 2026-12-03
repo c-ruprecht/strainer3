@@ -4,17 +4,20 @@ import argparse
 import glob
 import json
 import numpy as np
-import xgboost as xgb
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(SCRIPT_DIR, '..', 'data')
-# default: both models -> columns xgb2feat_prob / xgb2feat_call and xgb5feat_prob / xgb5feat_call
-DEFAULT_MODELS = [os.path.join(DATA_DIR, 'xgb_hitcall_2param'), os.path.join(DATA_DIR, 'hitcaller_xgb_5feat_sylph')]
+DEFAULT_BOXES = os.path.join(DATA_DIR, 'box_thresholds.csv')
 
-# sylph profile columns, carried over as sylph_<column> (as in the training table)
+# corner path of the box score (fitted on strain_challenge_3; the boxes in box_thresholds.csv were fitted with these)
+DEFAULT_C0, DEFAULT_C1 = -1.2, 0.40
+
+# sylph profile columns, carried over as sylph_<column> when --sylph_file is given (not used for calling)
 SYLPH_COLS = ['Taxonomic_abundance', 'Sequence_abundance', 'Adjusted_ANI', 'Eff_cov', 'ANI_5-95_percentile',
               'Eff_lambda', 'Lambda_5-95_percentile', 'Median_cov', 'Mean_cov_geq1', 'Containment_ind',
               'Naive_ANI', 'kmers_reassigned', 'Contig_name']
+
+
 def concat_files(paths, label):
     """read and concat tsv files that carry a 'strain' column"""
     li_dfs = []
@@ -54,9 +57,7 @@ def reads_to_target(path):
 
 
 def read_sylph(paths):
-    """sylph profile tsv(s) -> one row per strain x sample with sylph_<col> columns.
-    strain / sample are taken from 'strain' / 'sample' columns if present, otherwise derived from
-    Genome_file and Sample_file with the workflow's naming rules (see strip_seq_ext / reads_to_target)."""
+    """sylph profile tsv(s) -> one row per strain x sample with sylph_<col> columns."""
     dfs = []
     for p in paths:
         try:
@@ -84,9 +85,7 @@ def read_sylph(paths):
 
 
 def add_sylph(df_cov, df_sylph):
-    """left-join sylph onto the coverage table. Genomes sylph did not report stay NaN, which is how the model
-    was trained (NaN = not detected by sylph; do NOT fill with 0). Hits to background DBs (strains not in
-    the coverage table) drop out in the join."""
+    """left-join sylph onto the coverage table (genomes sylph did not report stay NaN)."""
     df_sylph = df_sylph.copy()
     for c in df_sylph.columns:
         if c.startswith('sylph_') and c not in ('sylph_Contig_name', 'sylph_Containment_ind',
@@ -97,151 +96,139 @@ def add_sylph(df_cov, df_sylph):
     out = df_cov.assign(_sample=key_sample).merge(df_sylph.rename(columns={'sample': '_sample'}),
                                                   on=['strain', '_sample'], how='left', validate='many_to_one')
     out = out.drop(columns='_sample')
-
     if df_sylph.empty:
-        print('WARNING: no sylph rows; all sylph features NaN (treated as "not detected by sylph")')
+        print('WARNING: no sylph rows; all sylph columns NaN')
         return out
-    # sanity checks on the join keys: a naming mismatch silently turns every sylph value into NaN
     cov_samples, sy_samples = set(key_sample), set(df_sylph['sample'])
     cov_strains, sy_strains = set(df_cov['strain']), set(df_sylph['strain'])
     print(f"sylph: {len(df_sylph)} rows | samples matched {len(cov_samples & sy_samples)}/{len(cov_samples)} | "
-          f"strains matched {len(cov_strains & sy_strains)}/{len(cov_strains)} | "
-          f"strain x sample with a sylph hit {out['sylph_Naive_ANI'].notna().sum()}/{len(out)}")
+          f"strains matched {len(cov_strains & sy_strains)}/{len(cov_strains)}")
     if not cov_samples & sy_samples or not cov_strains & sy_strains:
-        raise ValueError('no sylph strain/sample names match the coverage table, e.g. coverage '
-                         f"{sorted(cov_samples)[:3]} / {sorted(cov_strains)[:2]} vs sylph "
-                         f"{sorted(sy_samples)[:3]} / {sorted(sy_strains)[:2]}. Add 'strain' and 'sample' "
-                         'columns to the sylph tsv that match the coverage table.')
-    if cov_samples - sy_samples:
-        print(f'note: samples without any sylph hit to these strains: {sorted(cov_samples - sy_samples)[:10]}')
+        raise ValueError('no sylph strain/sample names match the coverage table; add matching '
+                         "'strain' and 'sample' columns to the sylph tsv")
     return out
 
 
-def model_label(meta):
-    """column prefix of a model: xgb<n features>feat, e.g. xgb2feat / xgb5feat"""
-    return f"xgb{len(meta['features'])}feat"
+# ---------------------------------------------------------------- box hit calling on effective coverage
+
+def zi_cap(zi, c0=DEFAULT_C0, c1=DEFAULT_C1):
+    """highest coverage this amount of zero inflation is allowed to support:
+    10^c0 * ((1 - zi) / zi)^(c1 * ln 10)"""
+    z = np.clip(np.asarray(zi, float), 1e-4, 1 - 1e-4)
+    return 10 ** c0 * ((1 - z) / z) ** (c1 * np.log(10))
 
 
-def parse_model_arg(arg):
-    """'<prefix>' or '<label>=<prefix>' -> (label or None, prefix)"""
-    if '=' in arg and not os.path.exists(arg + '.json'):
-        label, prefix = arg.split('=', 1)
-        return label, prefix
-    return None, arg
+def effective_coverage(cov, zi, c0=DEFAULT_C0, c1=DEFAULT_C1):
+    """coverage of rare k-mers, capped by zero inflation: min(cov, zi_cap(zi)); zi NaN -> coverage only"""
+    cov = np.nan_to_num(np.asarray(cov, float), nan=0.0)
+    zi = np.asarray(zi, float)
+    return np.where(np.isnan(zi), cov, np.minimum(cov, zi_cap(zi, c0, c1)))
 
 
-# rule names of the first notebook export ('thresholds' layout) -> names used here
-OLD_RULE_NAMES = {'max_F1': 'max F1', 'default_0.5': 'p >= 0.5',
-                  'precision_0.90': 'precision >= 0.90', 'precision_0.95': 'precision >= 0.95',
-                  'precision_0.99': 'precision >= 0.99'}
+def zi_limit(cov, c0=DEFAULT_C0, c1=DEFAULT_C1):
+    """corner path: largest zi allowed at effective coverage = cov (the zi edge of a box)"""
+    return 1 / (1 + np.exp((np.log10(cov) - c0) / c1))
 
 
-def meta_path(prefix):
-    """<prefix>_meta.json, or <prefix>.meta.json as written by the first notebook export"""
-    for p in (f'{prefix}_meta.json', f'{prefix}.meta.json'):
-        if os.path.exists(p):
-            return p
-    raise FileNotFoundError(f'no {prefix}_meta.json or {prefix}.meta.json')
+def load_boxes(path, c0, c1):
+    """box_thresholds.csv -> DataFrame (box, min_effective_coverage, max_all_zi_frac, precision, recall),
+    sorted from the strictest box down. Accepts the effective-coverage layout (min_effective_coverage)
+    and the earlier one (min_coverage_rare_kmers)."""
+    df = pd.read_csv(path)
+    cov_col = next((c for c in ('min_effective_coverage', 'min_coverage_rare_kmers') if c in df.columns), None)
+    if cov_col is None or 'box' not in df.columns:
+        raise KeyError(f"{path} needs a 'box' column and 'min_effective_coverage' (or 'min_coverage_rare_kmers')")
+    boxes = pd.DataFrame({
+        'box': df['box'].astype(str),
+        'min_effective_coverage': df[cov_col].astype(float),
+        'max_all_zi_frac': df['max_all_zi_frac'].astype(float) if 'max_all_zi_frac' in df else zi_limit(df[cov_col], c0, c1),
+        'precision': df.get('precision_heldout', df.get('target_precision', np.nan)),
+        'recall': df.get('recall_heldout', np.nan),
+    }).sort_values('min_effective_coverage', ascending=False).reset_index(drop=True)
+
+    # the boxes only sit on the corner path they were fitted with: warn if --c0/--c1 differ
+    expected = zi_limit(boxes['min_effective_coverage'].to_numpy(), c0, c1)
+    if 'max_all_zi_frac' in df and np.nanmax(np.abs(expected - boxes['max_all_zi_frac'].to_numpy())) > 0.01:
+        print(f'WARNING: the zi limits in {path} do not lie on the corner path c0={c0}, c1={c1}; '
+              'were the boxes fitted with other parameters?')
+    return boxes
 
 
-def normalise_meta(meta):
-    """accept both meta layouts: cutoffs/cutoff_rule/threshold, or the older thresholds/recommended_threshold"""
-    if 'cutoffs' not in meta and 'thresholds' in meta:
-        meta['cutoffs'] = {OLD_RULE_NAMES.get(k, k): {'threshold': v}
-                           for k, v in meta['thresholds'].items() if v is not None}
-        rec = meta.get('recommended_threshold')
-        meta.setdefault('cutoff_rule', OLD_RULE_NAMES.get(rec, rec) if rec else next(iter(meta['cutoffs'])))
-    if 'threshold' not in meta and meta.get('cutoff_rule') in meta.get('cutoffs', {}):
-        meta['threshold'] = meta['cutoffs'][meta['cutoff_rule']]['threshold']
-    return meta
+def pick_call_box(boxes, call_box):
+    """--call_box as a box name ('P≥0.95'), a target precision ('0.95') or 'P>=0.95'"""
+    names = list(boxes['box'])
+    want = call_box.replace('>=', '≥').strip()
+    if want in names:
+        return want
+    try:
+        t = float(want.replace('P≥', '').replace('P', ''))
+        for n in names:
+            if abs(float(n.replace('P≥', '')) - t) < 1e-9:
+                return n
+    except ValueError:
+        pass
+    raise KeyError(f"--call_box '{call_box}' is not a box in the box file, choose from {names}")
 
 
-def load_model(prefix):
-    """load the xgb model (<prefix>.json) and its metadata (<prefix>_meta.json or <prefix>.meta.json)"""
-    with open(meta_path(prefix)) as fh:
-        meta = normalise_meta(json.load(fh))
-    model = xgb.XGBClassifier()
-    model.load_model(f'{prefix}.json')
-    return model, meta
-
-
-def check_ranges(df, meta):
-    """warn when inputs fall outside what the model saw in training (e.g. samples deeper than ~8M reads)"""
-    for f, (lo, hi) in meta.get('feature_ranges', {}).items():
-        x = df[f].replace([np.inf, -np.inf], np.nan)
-        n_lo, n_hi = int((x < lo).sum()), int((x > hi).sum())
-        if n_lo or n_hi:
-            print(f'WARNING: {f}: {n_lo} rows below / {n_hi} rows above the training range [{lo:.4g}, {hi:.4g}]'
-                  + (' -> downsample reads into the training range' if f == 'total_evaluated' and n_hi else ''))
-
-
-def xgb_hit_call(df, model, meta, cutoff_rule=None, label='xgb'):
-    """add <label>_prob (P(present)) and <label>_call (0/1) to df using the features stored in meta"""
-    features = meta['features']
-    missing = [f for f in features if f not in df.columns]
-    if missing:
-        hint = ' (sylph features: give --sylph_file)' \
-            if any(f.startswith('sylph_') for f in missing) else ''
-        raise KeyError(f'model needs columns {missing}, not found in coverage table{hint}')
-
-    if cutoff_rule:
-        if cutoff_rule not in meta.get('cutoffs', {}):
-            raise KeyError(f"cutoff rule '{cutoff_rule}' not in model, choose from {list(meta['cutoffs'])}")
-        threshold = meta['cutoffs'][cutoff_rule]['threshold']
-    else:
-        cutoff_rule, threshold = meta['cutoff_rule'], meta['threshold']
-
-    check_ranges(df, meta)
-    # same preparation as in training: inf -> +/-1e12, NaN kept (xgboost routes missing values)
-    X = df[features].replace([np.inf, -np.inf], [1e12, -1e12]).astype(float)
+def box_hit_call(df, boxes, call_box, c0, c1):
+    """add effective_coverage, precision_call (strictest box reached, 'none' if below all),
+    precision_heldout / recall_heldout (held-out values of that box) and hit_call
+    (1 if the call box or a stricter one is reached)"""
     df = df.copy()
-    prob, call = f'{label}_prob', f'{label}_call'
-    df[prob] = model.predict_proba(X)[:, 1]
-    df[call] = (df[prob] >= threshold).astype(int)
-    print(f"{label} hit call: model {meta.get('model_name', '?')}, features {features}, rule '{cutoff_rule}', "
-          f"threshold {threshold:.3f} -> {df[call].sum()} of {len(df)} strain x sample calls")
+    eff = effective_coverage(df['coverage_rare_kmers'], df['all_zi_frac'], c0, c1)
+    df['effective_coverage'] = eff
+
+    box = np.full(len(df), 'none', dtype=object)
+    prec = np.full(len(df), np.nan)
+    rec = np.full(len(df), np.nan)
+    for _, b in boxes.iloc[::-1].iterrows():           # loosest first, stricter boxes overwrite
+        inside = eff >= b['min_effective_coverage']
+        box[inside] = b['box']; prec[inside] = b['precision']; rec[inside] = b['recall']
+    df['precision_call'] = box
+    df['precision_heldout'] = prec
+    df['recall_heldout'] = rec
+
+    t_call = boxes.loc[boxes['box'] == call_box, 'min_effective_coverage'].iloc[0]
+    df['hit_call'] = (eff >= t_call).astype(int)
+
+    print(f'box hit call: c0={c0}, c1={c1}, call box {call_box} (effective coverage >= {t_call:.4g}) '
+          f'-> {df["hit_call"].sum()} of {len(df)} strain x sample calls')
+    counts = df['precision_call'].value_counts()
+    for _, b in boxes.iterrows():
+        print(f"  {b['box']:>7}: effective coverage >= {b['min_effective_coverage']:.4g} "
+              f"(cov >= {b['min_effective_coverage']:.4g} and zi <= {b['max_all_zi_frac']:.3f}), "
+              f"precision {b['precision']:.3f}, recall {b['recall']:.3f} -> {counts.get(b['box'], 0)} rows")
     return df
 
 
 def main():
-    # to do, basename + strain name addition
-    parser = argparse.ArgumentParser(description='Using coverage and depth to make hit calls')
+    parser = argparse.ArgumentParser(description='Hit calls from coverage and zero inflation (box rule on effective coverage)')
     parser.add_argument('--coverage_file', help='a coverage_depth.tsv file')
     parser.add_argument('--hist_file', help='a zi_hist.tsv.gz file (coverage_depth_locations.py --export_hist)')
     parser.add_argument('--sylph_file', nargs='+',
-                        help='sylph profile tsv(s) of the same samples (same depth) against the same genomes, '
-                        'e.g. ds{ds}/sylph/{glist}.sylph_profile.tsv; needed if the model uses sylph_* features')
-    parser.add_argument('--coverage_dir', help = "Directory in which coverage files are contained, will discover "
+                        help='optional sylph profile tsv(s) of the same samples; joined as sylph_* columns, not used for calling')
+    parser.add_argument('--coverage_dir', help="Directory in which coverage files are contained, will discover "
                         "'coverage_depth.tsv' and 'zi_hist.tsv.gz' files in subdirectories and concat them")
-    parser.add_argument('--model', nargs='+', default=DEFAULT_MODELS,
-                        help = 'one or more xgb model prefixes (<prefix>.json + <prefix>_meta.json). Each model '
-                        'writes <label>_prob and <label>_call; label = xgb<n features>feat (e.g. xgb2feat, xgb5feat), '
-                        'or give it explicitly as <label>=<prefix>. Default: the 2- and 5-feature models in data/')
-    parser.add_argument('--cutoff_rule', nargs='+', default=['precision >= 0.95'],
-                        help = "probability cutoff stored in the model meta, e.g. 'max F1' or 'precision >= 0.99' "
-                        "(default: 'precision >= 0.95'). One rule for all models, or one per --model in the same order")
+    parser.add_argument('--box_file', default=DEFAULT_BOXES,
+                        help=f'box_thresholds.csv with the precision boxes (default: {DEFAULT_BOXES})')
+    parser.add_argument('--call_box', default='P≥0.95',
+                        help="box that defines a hit: its name ('P≥0.95') or its target precision ('0.95'). "
+                        "Every row still gets the strictest box it reaches in the 'precision_call' column")
+    parser.add_argument('--c0', type=float, default=DEFAULT_C0, help=f'corner path c0 (default {DEFAULT_C0})')
+    parser.add_argument('--c1', type=float, default=DEFAULT_C1, help=f'corner path c1 (default {DEFAULT_C1})')
     parser.add_argument('--output_dir', help='directory where output is saved')
-    parser.add_argument('--verbose',action='store_true', help = 'incluces all possible metrics from coverage_depth into hit call table')
+    parser.add_argument('--verbose', action='store_true', help='includes all metrics from coverage_depth in the hit call table')
     args = parser.parse_args()
 
     if not (args.coverage_file or args.coverage_dir):
         parser.error('give --coverage_file or --coverage_dir')
-
+    if not args.output_dir:
+        parser.error('give --output_dir')
     os.makedirs(args.output_dir, exist_ok=True)
 
-    # load the models first so a missing input fails before the slow file discovery
-    if len(args.cutoff_rule) not in (1, len(args.model)):
-        parser.error(f'give one --cutoff_rule for all models or one per model ({len(args.model)})')
-    rules = args.cutoff_rule * len(args.model) if len(args.cutoff_rule) == 1 else args.cutoff_rule
-    models = []   # (label, prefix, model, meta, cutoff rule)
-    for arg, rule in zip(args.model, rules):
-        label, prefix = parse_model_arg(arg)
-        model, meta = load_model(prefix)
-        models.append((label or model_label(meta), prefix, model, meta, rule))
-    labels = [m[0] for m in models]
-    if len(set(labels)) != len(labels):
-        parser.error(f'models share a column label {labels}; name them with --model <label>=<prefix>')
-    sylph_models = [p for _, p, _, meta, _ in models if any(f.startswith('sylph_') for f in meta['features'])]
+    # load the boxes first so a missing file fails before the slow file discovery
+    boxes = load_boxes(args.box_file, args.c0, args.c1)
+    call_box = pick_call_box(boxes, args.call_box)
 
     df_cov = None
     df_hist = None
@@ -269,8 +256,8 @@ def main():
         if glob_hist:
             df_hist = concat_files(glob_hist, 'histogram')
 
-            # fitting settings per run: histograms can be refit with any settings, but the exported metrics
-            # in coverage_depth.tsv are only comparable if all runs used the same ones
+            # fitting settings per run: the exported metrics in coverage_depth.tsv are only comparable
+            # if all runs used the same zero-inflation settings
             glob_params = glob.glob(os.path.join(coverage_dir, '**', 'zi_params.json'), recursive=True)
             params = {}
             for p in glob_params:
@@ -286,32 +273,27 @@ def main():
         df_hist.to_csv(hist_path, sep='\t', index=None)
         print(f"Saved {df_hist[['strain', 'sample']].drop_duplicates().shape[0]} strain x sample histograms to \n {hist_path}")
 
-    df_cov['depth_ratio'] = df_cov['depth_rare_kmers']/df_cov['depth_nonrare_kmers']
+    missing = [c for c in ('strain', 'sample', 'coverage_rare_kmers', 'all_zi_frac') if c not in df_cov.columns]
+    if missing:
+        raise KeyError(f'coverage table lacks {missing}')
+
+    if {'depth_rare_kmers', 'depth_nonrare_kmers'} <= set(df_cov.columns):
+        df_cov['depth_ratio'] = df_cov['depth_rare_kmers'] / df_cov['depth_nonrare_kmers']
 
     if sylph_paths:
         df_cov = add_sylph(df_cov, read_sylph(sylph_paths))
-    elif sylph_models:
-        parser.error(f"model(s) {sylph_models} use sylph features, give --sylph_file "
-                     f"(or only --model {DATA_DIR}/xgb_hitcall_2param for the strainer-only model)")
 
-    # make the hit calls, one <label>_prob / <label>_call pair per model
-    for label, prefix, model, meta, rule in models:
-        df_cov = xgb_hit_call(df_cov, model, meta, rule, label=label)
-    out_cols = [c for label in labels for c in (f'{label}_prob', f'{label}_call')]
-    if len(models) > 1:
-        calls = df_cov[[f'{l}_call' for l in labels]]
-        print('call agreement (rows called by each combination of models):')
-        print(calls.value_counts().rename('n').to_frame().to_string())
+    df_cov = box_hit_call(df_cov, boxes, call_box, args.c0, args.c1)
 
-    # non verbose: the models' input columns, their probabilities and calls
-    features = list(dict.fromkeys(f for *_, meta, _ in models for f in meta['features']))
-    df_hits = df_cov[['strain', 'sample'] + features + out_cols].copy()
-    if args.verbose:
-        df_hits = df_cov.copy()
+    out_cols = ['strain', 'sample', 'coverage_rare_kmers', 'all_zi_frac',
+                'effective_coverage', 'precision_call', 'hit_call']
+    df_hits = df_cov.copy() if args.verbose else df_cov[out_cols].copy()
+    df_hits = df_hits.rename(columns={'all_zi_frac': 'zi_all_kmers'})
     print(df_hits)
-    # sorted by the last model given (default: the 5-feature model)
-    df_hits.sort_values(f'{labels[-1]}_prob', ascending= False).to_csv(os.path.join(args.output_dir, 'hit_calls.tsv'), sep = '\t', index = None)
+    out_path = os.path.join(args.output_dir, 'hit_calls.tsv')
+    df_hits.sort_values('effective_coverage', ascending=False).to_csv(out_path, sep='\t', index=None)
+    print(f'Saved hit calls to {out_path}')
 
 
 if __name__ == "__main__":
-        main()
+    main()

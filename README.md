@@ -67,7 +67,7 @@ python scripts/scrubdb_hf.py pull \
   --download-dir /path/to/download/dir \
   --dest         /path/to/final/db \
   --cleanup \
-  --jobs 4
+  --jobs 10
 ````
 
 # Running strainer3:

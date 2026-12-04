@@ -22,7 +22,48 @@ from scipy.optimize import brentq
 
 
 
-def get_sample_coverage(df_hits, df_counts, rare_t = 1000):
+def pick_rare_kmers(df_counts, kmers_used, rare_min_frac=0.1):
+    """
+    Rare k-mers = the k-mers with the lowest scrub count (pangenome + metagenome).
+    The count threshold is raised over the count values that occur (0, 1, 2, ...) until the rare k-mers
+    make up at least rare_min_frac of the strain's k-mers (kmers_used). Ties at the threshold are all kept,
+    so the actual fraction can be higher.
+    Returns (df with '#kmer', 'count', 'rare_count'; label '==0' / '<=t'; threshold t; actual fraction).
+    """
+    dc = df_counts.loc[df_counts['#kmer'].isin(kmers_used)]
+    n_total = len(kmers_used)
+    if n_total == 0 or len(dc) == 0:
+        out = dc.iloc[0:0].copy(); out['rare_count'] = '==0'
+        return out, '==0', 0, 0.0
+    need = int(np.ceil(rare_min_frac * n_total))
+    levels = np.sort(dc['count'].unique())
+    t = levels[-1]
+    for t in levels:
+        if (dc['count'] <= t).sum() >= need:
+            break
+    out = dc.loc[dc['count'] <= t].copy()
+    t = int(t)
+    label = '==0' if t == 0 else f'<={t}'
+    out['rare_count'] = label
+    return out, label, t, len(out) / n_total
+
+
+def rare_frac_for_strain(strain, default_frac, table_path=None):
+    """
+    rare_min_frac for this strain: first row of an optional TSV (columns pattern, rare_min_frac) whose
+    regular expression matches the strain name (e.g. '^Escherichia', 'Enterococcus_faecalis'), else the default.
+    Allows genus- or species-specific settings later without changing the code.
+    """
+    if not table_path:
+        return default_frac, 'default'
+    tab = pd.read_csv(table_path, sep='\t', comment='#')
+    for row in tab.itertuples():
+        if re.search(str(row.pattern), str(strain)):
+            return float(row.rare_min_frac), str(row.pattern)
+    return default_frac, 'default'
+
+
+def get_sample_coverage(df_hits, df_counts, rare_min_frac=0.1):
 
     df_counts = df_counts.drop(columns=['reference_count', 'drug_count']).set_index('#kmer').sum(axis=1)
     df_counts = df_counts.reset_index(name= 'count')
@@ -35,30 +76,30 @@ def get_sample_coverage(df_hits, df_counts, rare_t = 1000):
                                 'depth_all_kmers': round(df.mean(axis=0),2),
                             })
 
-    max_t = 1
-    for t in range(0, max_t + 1):
-        df_counts_uni = df_counts.loc[df_counts['count'] <= t].copy()
-        if len(df_counts_uni) >= rare_t:
-            break
-    rare_count = '==0' if t == 0 else f'<={t}'
-    df_counts_uni['rare_count'] = rare_count
+    # rare k-mers: lowest scrub counts, threshold raised until rare_min_frac of the strain's k-mers is reached
+    df_counts_uni, rare_count, rare_t_used, rare_frac = pick_rare_kmers(df_counts, df.index, rare_min_frac)
 
     df_unique = df_hits.loc[df_hits['#kmer'].isin(df_counts_uni['#kmer'])].set_index('#kmer')
+    n_uni = len(df_unique)
 
     df_cov_depth_uni = pd.DataFrame({'rare_kmers_hit': (df_unique > 0).sum(axis=0),
-                                'rare_kmers_total': len(df_unique),
-                                'coverage_rare_kmers': round((df_unique > 0).sum(axis=0)/len(df_unique),4),
-                                'depth_rare_kmers': round(df_unique.mean(axis=0),2),
+                                'rare_kmers_total': n_uni,
+                                'coverage_rare_kmers': round((df_unique > 0).sum(axis=0)/n_uni, 4) if n_uni else np.nan,
+                                'depth_rare_kmers': round(df_unique.mean(axis=0),2) if n_uni else np.nan,
                                 'rare_count': rare_count,
-                            })
+                                'rare_count_threshold': rare_t_used,      # 0 / 1 = strain-level rare set; higher = lineage-level
+                                'rare_min_frac': rare_min_frac,
+                                'rare_frac_actual': round(rare_frac, 4),
+                            }, index=df.columns)
 
     df_nonunique = df_hits.loc[df_hits['#kmer'].isin(df_counts_uni['#kmer'])==False].set_index('#kmer')
+    n_non = len(df_nonunique)
 
     df_cov_depth_nonuni = pd.DataFrame({'nonrare_kmers_hit': (df_nonunique > 0).sum(axis=0),
-                                'nonrare_kmers_total': len(df_nonunique),
-                                'coverage_nonrare_kmers': round((df_nonunique > 0).sum(axis=0)/len(df_nonunique),4),
-                                'depth_nonrare_kmers': round(df_nonunique.mean(axis=0),2),
-                            })
+                                'nonrare_kmers_total': n_non,
+                                'coverage_nonrare_kmers': round((df_nonunique > 0).sum(axis=0)/n_non, 4) if n_non else np.nan,
+                                'depth_nonrare_kmers': round(df_nonunique.mean(axis=0),2) if n_non else np.nan,
+                            }, index=df.columns)
     df_cov_depth = pd.concat([df_cov_depth, df_cov_depth_uni, df_cov_depth_nonuni], axis = 1)
 
     return df_cov_depth, df_counts_uni, df_unique, df_nonunique
@@ -751,7 +792,11 @@ def main():
     parser.add_argument('--strain', help = 'add a name for the target strain you are tracking')
     parser.add_argument('--reference', '-r', help = 'Path to reference file of a strain. Can be used to map kmers to locations')
     parser.add_argument('--terminal_dist', type = int, default = 0, help = 'distance from end of contig. Kmers within that range will be dropped')
-    parser.add_argument('--rare_min_count', type = int, default = 1000, help = 'Minimal rare kmers required, if less count 0 kmers are present after scrub, count 1 kmers are included')
+    parser.add_argument('--rare_min_frac', type = float, default = 0.1, help = 'Minimal fraction of the strain k-mers that must be rare. '
+                        'The scrub-count threshold for "rare" is raised (0, 1, 2, ...) until this fraction is reached; '
+                        'the threshold used is written as rare_count / rare_count_threshold (0-1 = strain level, higher = lineage level)')
+    parser.add_argument('--rare_frac_table', default = None, help = 'Optional TSV with columns pattern, rare_min_frac: the first regular '
+                        'expression matching the strain name sets its rare_min_frac (genus/species-specific settings)')
     parser.add_argument('--figures', choices=['png','svg', 'both','none'], default='none', help = 'Change to svg, png or both if you want figures to be saved.')
     parser.add_argument('--export_hist', action='store_true', help = 'export kmer hit count histograms per sample and kmer subset (input for parameter optimisation)')
     parser.add_argument('--export_kmers', action='store_true', help = 'export per-kmer positions, blocks, rare flag, scrub counts and sparse '
@@ -828,7 +873,13 @@ def main():
     main_window = args.gc_window if args.reference else 0
 
     # get sample coverage for all kemrs and unique/rare kmers
-    df_cov_depth, df_cnt_uni, df_hits_unique, df_hits_shared = get_sample_coverage(df_hits=df_hits, df_counts= df_counts, rare_t = args.rare_min_count)
+    rare_min_frac, rare_frac_source = rare_frac_for_strain(basename, args.rare_min_frac, args.rare_frac_table)
+    df_cov_depth, df_cnt_uni, df_hits_unique, df_hits_shared = get_sample_coverage(df_hits=df_hits, df_counts= df_counts,
+                                                                                   rare_min_frac = rare_min_frac)
+    df_cov_depth['rare_frac_source'] = rare_frac_source
+    print(f"rare k-mers: {df_cov_depth['rare_kmers_total'].iloc[0]} ({df_cov_depth['rare_frac_actual'].iloc[0]:.1%} of "
+          f"{df_cov_depth['all_kmers_total'].iloc[0]}), scrub count {df_cov_depth['rare_count'].iloc[0]} "
+          f"(target {rare_min_frac:.1%}, {rare_frac_source})")
     df_cov_depth = df_cov_depth.reset_index(names='sample')
 
     if args.reference:

@@ -201,6 +201,28 @@ def box_hit_call(df, boxes, call_box, c0, c1):
     return df
 
 
+def add_called_abundance(df):
+    """
+    Relative abundances of called strains only (the values to report): strains with hit_call == 0 are set to 0.
+    *_sample_*_called : share of the sample's DNA, uncalled strains 0 (no renormalisation needed)
+    *_glist_*_called  : share of genome copies among the CALLED strains of the same sample x genome list
+    The uncensored columns (all strains) stay for diagnostics. Also used by the Snakefile after fit_gc's columns
+    are joined in.
+    """
+    called = df['hit_call'].fillna(0).astype(int) == 1
+    for col in ('rel_abund_sample_all', 'rel_abund_sample_all_gc'):
+        if col in df.columns:
+            df[f'{col}_called'] = df[col].where(called, 0.0)
+    if 'genome_list' in df.columns:
+        for src, dst in (('depth_all_kmers_exact', 'rel_abund_glist_all_called'),
+                         ('depth_all_kmers_gc', 'rel_abund_glist_all_gc_called')):
+            if src in df.columns:
+                dep = df[src].where(called, 0.0)
+                tot = dep.groupby([df['sample'], df['genome_list']]).transform('sum')
+                df[dst] = (dep / tot.where(tot > 0) * 100).fillna(0.0)
+    return df
+
+
 def main():
     parser = argparse.ArgumentParser(description='Hit calls from coverage and zero inflation (box rule on effective coverage)')
     parser.add_argument('--coverage_file', help='a coverage_depth.tsv file')
@@ -294,12 +316,15 @@ def main():
                 df_cov[dst] = dep / dep.groupby([df_cov['sample'], df_cov['genome_list']]).transform('sum') * 100
     elif 'depth_all_kmers_exact' in df_cov.columns:
         print("NOTE: no 'genome_list' column in the coverage table; rel_abund_glist_all not computed")
+    df_cov = add_called_abundance(df_cov)
 
     out_cols = ['strain', 'sample', 'coverage_rare_kmers', 'all_zi_frac',
                 'effective_coverage', 'precision_call', 'hit_call']
     # relative abundances (from coverage_depth.tsv, or computed above) also in the short table
     rel_cols = ['genome_list', 'depth_all_kmers_exact', 'depth_all_kmers_gc',
-                'rel_abund_sample_all', 'rel_abund_sample_all_gc', 'rel_abund_glist_all', 'rel_abund_glist_all_gc']
+                'rel_abund_sample_all', 'rel_abund_sample_all_gc', 'rel_abund_glist_all', 'rel_abund_glist_all_gc',
+                'rel_abund_sample_all_called', 'rel_abund_sample_all_gc_called',
+                'rel_abund_glist_all_called', 'rel_abund_glist_all_gc_called']
     out_cols += [c for c in rel_cols if c in df_cov.columns and c not in out_cols]
     df_hits = df_cov.copy() if args.verbose else df_cov[out_cols].copy()
     df_hits = df_hits.rename(columns={'all_zi_frac': 'zi_all_kmers'})

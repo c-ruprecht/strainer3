@@ -22,24 +22,17 @@ from scipy.optimize import brentq
 
 
 
-def pick_rare_kmers(df_counts, kmers_used, rare_min_kmers=1000):
-    """
-    Rare k-mers = the k-mers at the lowest scrub count (pangenome + metagenome) that occurs among the strain's k-mers.
-      m = lowest count with any k-mers (0 for most strains; e.g. 29 for a lineage with many near-identical genomes)
-      if at least rare_min_kmers k-mers have count <= m: rare = count <= m
-      else:                                                rare = count <= m + 1   (one step up, no further)
-    Returns (df with '#kmer', 'count', 'rare_count'; label '==m' / '<=m+1'; threshold used; fraction of the strain's k-mers).
-    """
+def pick_rare_kmers(df_counts, kmers_used, rare_min_kmers=1000, max_extra_levels=2):
     dc = df_counts.loc[df_counts['#kmer'].isin(kmers_used)]
     n_total = len(kmers_used)
     if n_total == 0 or len(dc) == 0:
         out = dc.iloc[0:0].copy(); out['rare_count'] = '==0'
         return out, '==0', 0, 0.0
     m = int(dc['count'].min())
-    if (dc['count'] <= m).sum() >= rare_min_kmers:
-        t, label = m, f'=={m}'
-    else:
-        t, label = m + 1, f'<={m + 1}'
+    t = m
+    while t < m + max_extra_levels and (dc['count'] <= t).sum() < rare_min_kmers:
+        t += 1
+    label = f'=={m}' if t == m else f'<={t}'
     out = dc.loc[dc['count'] <= t].copy()
     out['rare_count'] = label
     return out, label, t, len(out) / n_total

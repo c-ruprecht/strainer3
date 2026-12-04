@@ -285,8 +285,22 @@ def main():
 
     df_cov = box_hit_call(df_cov, boxes, call_box, args.c0, args.c1)
 
+    # relative abundance within the genome list (% of genome copies): needs all strains of a sample, so it is
+    # computed here; only where the coverage table says which genome list a strain belongs to
+    if 'genome_list' in df_cov.columns:
+        for src, dst in (('depth_all_kmers_exact', 'rel_abund_glist_all'), ('depth_all_kmers_gc', 'rel_abund_glist_all_gc')):
+            if src in df_cov.columns:
+                dep = df_cov[src]
+                df_cov[dst] = dep / dep.groupby([df_cov['sample'], df_cov['genome_list']]).transform('sum') * 100
+    elif 'depth_all_kmers_exact' in df_cov.columns:
+        print("NOTE: no 'genome_list' column in the coverage table; rel_abund_glist_all not computed")
+
     out_cols = ['strain', 'sample', 'coverage_rare_kmers', 'all_zi_frac',
                 'effective_coverage', 'precision_call', 'hit_call']
+    # relative abundances (from coverage_depth.tsv, or computed above) also in the short table
+    rel_cols = ['genome_list', 'depth_all_kmers_exact', 'depth_all_kmers_gc',
+                'rel_abund_sample_all', 'rel_abund_sample_all_gc', 'rel_abund_glist_all', 'rel_abund_glist_all_gc']
+    out_cols += [c for c in rel_cols if c in df_cov.columns and c not in out_cols]
     df_hits = df_cov.copy() if args.verbose else df_cov[out_cols].copy()
     df_hits = df_hits.rename(columns={'all_zi_frac': 'zi_all_kmers'})
     print(df_hits)

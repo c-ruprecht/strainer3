@@ -236,25 +236,115 @@ def window_evenness(df_loc, df_hits, window=200):
     return out
 
 
+### GC bias: fragment-scale GC per kmer, GC-binned hits, and applying a fitted GC curve
+# The GC curve itself is fitted per sample across all strains by fit_gc_curve.py:
+#   hits(strain, gc_bin) ~ Poisson(n_kmers * exp(a_strain + f_sample(gc)))
+# This script only exports the binned table (enough to recompute any correction later)
+# and applies a curve if one is passed with --gc_curve.
+GC_BINS = 101                                    # 1% bins, 0..100
+
+def kmer_fragment_gc(records, df_loc, window=400):
+    """GC of a `window`-bp stretch of the reference centred on each kmer (fragment-scale GC).
+    df_loc: '#kmer', 'contig_id', 'kmer_position'. Returns a Series '#kmer' -> GC fraction (N bases ignored)."""
+    df_loc = df_loc.reset_index(drop=True)
+    k = int(df_loc['#kmer'].str.len().iloc[0]) if len(df_loc) else 0
+    out = np.full(len(df_loc), np.nan)
+    acgt, gc_b = np.frombuffer(b'ACGT', np.uint8), np.frombuffer(b'GC', np.uint8)
+    for cid, idx in df_loc.groupby('contig_id').indices.items():
+        a = np.frombuffer(str(records[cid]).upper().encode(), dtype=np.uint8)
+        cg = np.concatenate([[0], np.cumsum(np.isin(a, gc_b))])
+        cn = np.concatenate([[0], np.cumsum(np.isin(a, acgt))])
+        centre = df_loc['kmer_position'].to_numpy()[idx] + k // 2
+        st = np.clip(centre - window // 2, 0, len(a))
+        en = np.clip(centre + window // 2, 0, len(a))
+        n = cn[en] - cn[st]
+        out[idx] = np.where(n > 0, (cg[en] - cg[st]) / np.maximum(n, 1), np.nan)
+    return pd.Series(out, index=df_loc['#kmer'].to_numpy())
+
+def kmer_own_gc(kmers):
+    """fallback without a reference: GC of the kmer itself (coarse, k+1 levels)"""
+    kmers = pd.Series(list(kmers))
+    return pd.Series(kmers.str.upper().str.count('[GC]').to_numpy() / kmers.str.len().to_numpy(), index=kmers.to_numpy())
+
+def gc_bin_table(df_hits, kmer_gc, strain, gc_window=None, genome_list=None):
+    """
+    per sample and 1% GC bin: n_kmers (kmers in the bin) and hits (summed hit counts).
+    Everything a GC correction needs: corrected depth = sum(hits) / sum(n_kmers * 2**log2_factor(gc_bin)).
+    gc_window / genome_list are written as columns (several windows can be stacked in one file).
+    """
+    samples = [c for c in df_hits.columns if c != '#kmer']
+    gc = df_hits['#kmer'].map(kmer_gc).to_numpy(float)
+    ok = np.isfinite(gc)
+    b = np.clip(np.floor(gc[ok] * 100), 0, GC_BINS - 1).astype(int)
+    n = np.bincount(b, minlength=GC_BINS)
+    keep = np.nonzero(n)[0]
+    rows = []
+    for smp in samples:
+        h = np.bincount(b, weights=df_hits[smp].to_numpy(float)[ok], minlength=GC_BINS)
+        rows.append(pd.DataFrame({'genome_list': genome_list or '', 'strain': strain, 'sample': smp,
+                                  'gc_window': gc_window if gc_window is not None else 0, 'gc_bin': keep,
+                                  'n_kmers': n[keep], 'hits': h[keep].round().astype(np.int64)}))
+    return pd.concat(rows, ignore_index=True)
+
+def read_gc_curve(path):
+    """TSV with gc_bin, log2_factor (observed / true depth) and optionally sample ('*' or missing = all samples)"""
+    c = pd.read_csv(path, sep='\t')
+    if 'sample' not in c.columns:
+        c['sample'] = '*'
+    c['sample'] = c['sample'].astype(str)
+    return c
+
+def curve_vector(curve, sample):
+    """log2 factor for all 101 bins: the sample's curve, else the '*' curve; interpolated inside, flat outside"""
+    c = curve.loc[curve['sample'] == str(sample)]
+    if c.empty:
+        c = curve.loc[curve['sample'] == '*']
+    if c.empty:
+        return None
+    f = c.groupby('gc_bin')['log2_factor'].mean().reindex(range(GC_BINS))
+    return f.interpolate(limit_area='inside').ffill().bfill().to_numpy()
+
+def gc_corrected_depth(bins, curve):
+    """sample -> GC-corrected depth over all kmers, from the gc_bin table (one gc_window).
+    A curve with a gc_window column is matched to the bins' window."""
+    if 'gc_window' in curve.columns and 'gc_window' in bins.columns:
+        curve = curve.loc[curve['gc_window'].isin(bins['gc_window'].unique())]
+    out = {}
+    for smp, d in bins.groupby('sample', sort=False):
+        f = curve_vector(curve, smp)
+        if f is None:
+            out[smp] = np.nan
+            continue
+        expected = (d['n_kmers'].to_numpy(float) * 2.0 ** f[d['gc_bin'].to_numpy()]).sum()
+        out[smp] = d['hits'].sum() / expected if expected > 0 else np.nan
+    return pd.Series(out, name='depth_all_kmers_gc')
+
+
 
 ### per-kmer export (input for sliding-window / Poisson-HMM analyses)
 SCRUB_COLS = ['reference_count', 'pangenome_count', 'metagenome_count', 'drug_count']
 
-def export_kmer_table(df_loc_counts, df_hits, total_evaluated, outpath, basename):
+def export_kmer_table(df_loc_counts, df_hits, total_evaluated, outpath, basename, kmer_gc=None):
     """
     Three files, all keyed by kmer_idx = rank of the kmer along the genome (contigs by id, then position):
       {basename}.kmers.tsv.gz        one row per mapped (internal) kmer: kmer_idx, kmer, contig_id, contig_length,
-                                     kmer_position, block_id, block_size, rare (1/0), rare_count, scrub counts
+                                     kmer_position, block_id, block_size, rare (1/0), rare_count, scrub counts,
+                                     gc_kmer and gc_<w>bp (fragment GC at each exported window, if kmer_gc is given)
       {basename}.kmer_hits_long.tsv.gz  sparse hits: kmer_idx, sample, count  (count > 0 only; every kmer of
                                      kmers.tsv.gz that is missing for a sample has count 0)
       {basename}.kmer_samples.tsv    sample, total_evaluated, kmers_hit (also lists samples with no hits at all)
+    kmer_gc: dict column name -> Series '#kmer' -> GC fraction
     """
     loc = df_loc_counts.reset_index() if '#kmer' not in df_loc_counts.columns else df_loc_counts
     loc = loc.sort_values(['contig_id', 'kmer_position']).reset_index(drop=True)
     loc['kmer_idx'] = np.arange(len(loc), dtype=np.int64)
     loc['rare'] = loc['rare_count'].notna().astype(int) if 'rare_count' in loc else 0
+    gc_cols = []
+    for name, s in (kmer_gc or {}).items():
+        loc[name] = loc['#kmer'].map(s).round(4)
+        gc_cols.append(name)
     cols = (['kmer_idx', '#kmer', 'contig_id', 'contig_length', 'kmer_position', 'block_id', 'block_size', 'rare', 'rare_count']
-            + [c for c in SCRUB_COLS if c in loc.columns])
+            + [c for c in SCRUB_COLS if c in loc.columns] + gc_cols)
     cols = [c for c in cols if c in loc.columns]
     kmers_path = os.path.join(outpath, f'{basename}.kmers.tsv.gz')
     loc[cols].rename(columns={'#kmer': 'kmer'}).to_csv(kmers_path, sep='\t', index=False)
@@ -668,6 +758,16 @@ def main():
                         'per-sample hit counts (input for sliding-window / Poisson-HMM analyses; needs --reference)')
     parser.add_argument('--zi_q', type = float, default = ZI_PARAMS['q'], help = 'Poisson quantile for the upper trim: kmers above it are high-depth, present but not used for the depth fit')
     parser.add_argument('--zi_min_pos', type = int, default = ZI_PARAMS['min_pos'], help = 'min positive kmers to fit')
+    parser.add_argument('--kmer_sampling_rate', type = float, default = None, help = 'fraction of the genome kmers kept in the strain kmer set. '
+                        'Default: taken from --reference (total_strain_kmers / genome length); without a reference 0.01')
+    parser.add_argument('--gc_window', type = int, default = 400, help = 'bp of reference around each kmer used for its GC (about the library insert size); '
+                        'the window used for strain_gc_frag and --gc_curve')
+    parser.add_argument('--gc_export_windows', default = '150,400,1000', help = 'comma-separated windows (bp) exported in {strain}.gc_bins.tsv.gz '
+                        '(and as gc_<w>bp columns of the --export_kmers table), so window size can be compared without rerunning')
+    parser.add_argument('--genome_list', default = '', help = 'name of the genome list the strain belongs to; written to coverage_depth.tsv '
+                        'and the GC bins (needed for the within-genome-list relative abundance)')
+    parser.add_argument('--gc_curve', help = 'optional GC curve (TSV: [sample,] gc_bin, log2_factor) from fit_gc_curve.py; '
+                        'adds depth_all_kmers_gc and rel_abund_sample_all_gc')
 
     args = parser.parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
@@ -699,7 +799,8 @@ def main():
 
     # get hit locations and strip terminal kmers
     if args.reference:
-        df_locs, _ = build_mapped_kmers_ahocorasick(records= load_genome(args.reference),
+        records = load_genome(args.reference)
+        df_locs, _ = build_mapped_kmers_ahocorasick(records= records,
                                                     terminal_dist= args.terminal_dist,
                                                     kmers = df_hits['#kmer'].to_list())
 
@@ -713,6 +814,19 @@ def main():
         df_loc_counts = add_block_ids(df_loc_counts, count_cols= None)
 
 
+    # GC per kmer: fragment GC from the reference at every exported window (+ the kmer's own GC);
+    # without a reference only the kmer's own GC
+    gc_windows = sorted({int(w) for w in str(args.gc_export_windows).split(',') if w.strip()} | {args.gc_window})
+    kmer_gc_own = kmer_own_gc(df_hits['#kmer'])
+    if args.reference:
+        _loc = df_internal[['#kmer', 'contig_id', 'kmer_position']]
+        kmer_gc_w = {w: kmer_fragment_gc(records, _loc, window=w) for w in gc_windows}
+        gc_source = 'reference'
+    else:
+        kmer_gc_w = {0: kmer_gc_own}             # window 0 = the kmer itself
+        gc_source = 'kmer'
+    main_window = args.gc_window if args.reference else 0
+
     # get sample coverage for all kemrs and unique/rare kmers
     df_cov_depth, df_cnt_uni, df_hits_unique, df_hits_shared = get_sample_coverage(df_hits=df_hits, df_counts= df_counts, rare_t = args.rare_min_count)
     df_cov_depth = df_cov_depth.reset_index(names='sample')
@@ -723,7 +837,8 @@ def main():
         df_blocks = call_blocks(df_hits= df_hits, df_blocks=df_loc_counts, counts = None)
         df_blocks.to_csv(os.path.join(outpath, "blocks.tsv"), sep='\t')
         if args.export_kmers:
-            export_kmer_table(df_loc_counts, df_hits, total_evaluated, outpath, basename)
+            gc_export = {'gc_kmer': kmer_gc_own, **{f'gc_{w}bp': s for w, s in kmer_gc_w.items()}}
+            export_kmer_table(df_loc_counts, df_hits, total_evaluated, outpath, basename, kmer_gc=gc_export)
     elif args.export_kmers:
         print('WARNING: --export_kmers needs --reference (kmer positions); nothing exported')
 
@@ -745,6 +860,17 @@ def main():
     # strain GC content: a genus-level fingerprint (taxon proxy) -> for stratifying / checking, not as a model feature
     df_cov_depth['strain_gc'] = round(np.mean([(k.upper().count('G') + k.upper().count('C')) / len(k) for k in df_hits['#kmer']]), 4)
 
+    # GC bins per window (input of fit_gc_curve.py, and enough to recompute any GC correction)
+    df_gc_bins_all = pd.concat([gc_bin_table(df_hits, s, basename, gc_window=w, genome_list=args.genome_list)
+                                for w, s in kmer_gc_w.items()], ignore_index=True)
+    df_gc_bins_all.to_csv(os.path.join(outpath, f'{basename}.gc_bins.tsv.gz'), sep='\t', index=False)
+    df_gc_bins = df_gc_bins_all.loc[df_gc_bins_all['gc_window'] == main_window]
+    kmer_gc = kmer_gc_w[main_window]
+    df_cov_depth['strain_gc_frag'] = round(float(np.nanmean(df_hits['#kmer'].map(kmer_gc))), 4)
+    df_cov_depth['strain_gc_frag_sd'] = round(float(np.nanstd(df_hits['#kmer'].map(kmer_gc))), 4)
+    df_cov_depth['gc_source'] = gc_source
+    df_cov_depth['genome_list'] = args.genome_list
+
     # get relative abundance
     df_cov_depth = df_cov_depth.merge(total_evaluated, on='sample', how='left')
 
@@ -755,11 +881,40 @@ def main():
         # depth of strain-specific vs shared kmers among present kmers: a relative inflates shared depth (ratio < 1)
         df_cov_depth['depth_rare_over_share'] = df_cov_depth['rare_lambda'] / df_cov_depth['share_lambda']
 
-    # relative abundance from the robust depth (no zeros, no high-depth tail)
-    for sub in zi_subsets:
-        if sub == 'share':
-            continue
-        df_cov_depth[f'relative_abundance_{sub}'] = round((df_cov_depth[f'{sub}_lambda'] * df_cov_depth['total_strain_kmers'] / df_cov_depth['total_evaluated']) * 100, 4)
+    # relative abundance within the sample (% of the sample's sequenced DNA), from the mean depth over all kmers
+    # (zeros and high-depth kmers kept). Unrounded depth: rounding to 2 decimals zeroes strains below 0.005x.
+    # Within the genome list (% of genome copies) needs all strains of a sample -> fit_gc_curve.py
+    hits_sum = df_hits.set_index('#kmer').sum(axis=0)
+    df_cov_depth['all_hits_sum'] = df_cov_depth['sample'].map(hits_sum)
+    df_cov_depth['depth_all_kmers_exact'] = df_cov_depth['all_hits_sum'] / df_cov_depth['all_kmers_total']
+    # genome size in kmers: from the reference (ACGT bases) unless a sampling rate is given
+    if args.kmer_sampling_rate:
+        rate = args.kmer_sampling_rate
+    elif args.reference:
+        genome_len = sum(sum(str(s).upper().count(b) for b in 'ACGT') for s in records.values())
+        rate = df_cov_depth['total_strain_kmers'].iloc[0] / genome_len
+        print(f'kmer sampling rate from the reference: {rate:.4f} ({genome_len} bp)')
+    else:
+        rate = 0.01
+        print('WARNING: no --reference and no --kmer_sampling_rate; assuming 0.01')
+    df_cov_depth['kmer_sampling_rate'] = rate
+    df_cov_depth['genome_kmers_est'] = df_cov_depth['total_strain_kmers'] / rate
+    df_cov_depth['rel_abund_sample_all'] = (df_cov_depth['depth_all_kmers_exact'] * df_cov_depth['genome_kmers_est']
+                                            / df_cov_depth['total_evaluated'] * 100)
+
+    # GC-corrected version, if a curve is given; recomputable later from {basename}.gc_bins.tsv.gz
+    df_cov_depth['gc_window'] = main_window
+    if args.gc_curve and not os.path.exists(args.gc_curve):
+        print(f'WARNING: --gc_curve {args.gc_curve} not found (run fit_gc_curve.py over all strains first); '
+              'GC-corrected columns left empty')
+        args.gc_curve = None
+    df_cov_depth['gc_curve'] = os.path.basename(args.gc_curve) if args.gc_curve else ''
+    if args.gc_curve:
+        df_cov_depth['depth_all_kmers_gc'] = df_cov_depth['sample'].map(gc_corrected_depth(df_gc_bins, read_gc_curve(args.gc_curve)))
+    else:
+        df_cov_depth['depth_all_kmers_gc'] = np.nan
+    df_cov_depth['rel_abund_sample_all_gc'] = (df_cov_depth['depth_all_kmers_gc'] * df_cov_depth['genome_kmers_est']
+                                               / df_cov_depth['total_evaluated'] * 100)
 
 
     # Exports and figures

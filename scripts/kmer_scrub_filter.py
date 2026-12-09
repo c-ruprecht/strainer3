@@ -183,6 +183,10 @@ def main():
     parser.add_argument("--basename", '-n', help= "Rename filename")
     parser.add_argument("--keep_equal_rare", action='store_true' ,help = 'keeps all kmers that have the same count as the rarest percentile, \
                         this can lead to larger kmer counts with bad scrubs')
+    parser.add_argument("--min_kmers", type=int, default=1000, help = "Fail if fewer than this many \
+    kmers remain after the drug scrub (match coverage_depth.py --rare_min_kmers); default 1000")
+    parser.add_argument("--allow_few_kmers", action='store_true', help = "Never fail on the drug scrub: \
+    write whatever kmers remain (even below --min_kmers) with a warning")
 
     args = parser.parse_args()
     if args.min_fraction < 0.0 or args.min_fraction > 1.0:
@@ -268,13 +272,21 @@ def main():
             print("#fraction kmers remaining drug post scrub:" + str(fraction_kmer_remaining_post_drug_scrub))
             print("#drug_scrubbed kmers:" + str(drug_scrubbed))
 
-            # don't go on if not enough kmers left after the drug scrub
-            if (fraction_kmer_remaining_post_drug_scrub < args.min_fraction * 2):
-                raise Exception('ERROR: too few kmers remain after drug scrub. Are your drug strains too similar?')
+            # only stop if too few kmers remain to supply the rare kmer set downstream
+            if len(strain_hash) < args.min_kmers:
+                msg = (f"only {len(strain_hash)} kmers remain after drug scrub (--min_kmers {args.min_kmers}). "
+                       "Are your drug strains too similar?")
+                if not args.allow_few_kmers:
+                    raise Exception("ERROR: " + msg)
+                sys.stderr.write("WARNING: " + msg + " Continuing (--allow_few_kmers).\n")
 
-        
-
-        if args.independent:
+        # drug scrub already used up the -m budget: keep every remaining kmer, no pangenome/metagenome scrub.
+        # coverage_depth.py picks the rare set from these by scrub count (lowest count m, up to m+2)
+        if len(strain_hash) <= args.min_fraction * all_kmers:
+            print("#drug scrub left " + str(len(strain_hash)) + " <= min_fraction of kmers: keeping all, "
+                  "no pangenome/metagenome scrub")
+            strain_hash_scrubbed = strain_hash
+        elif args.independent:
             strain_hash_scrubbed = independent_scrub(args.min_fraction, pangenome_hash, metagenome_hash, strain_hash, all_kmers)
         else:
             strain_hash_scrubbed = joint_scrub(args.min_fraction, pangenome_hash, metagenome_hash, strain_hash, all_kmers, drug_scrubbed) 
